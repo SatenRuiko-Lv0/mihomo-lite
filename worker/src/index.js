@@ -8,7 +8,7 @@ async function fetchVersion(url) {
   const sep = url.includes("?") ? "&" : "?";
   const resp = await fetch(`${url}${sep}_=${Date.now()}`, {
     headers: { "User-Agent": UA, "Cache-Control": "no-cache" },
-    cf: { cacheTtl: 0, cacheEverything: false },
+    redirect: "follow",
   });
   if (!resp.ok) {
     if (resp.status === 404) return "";
@@ -81,19 +81,26 @@ export default {
   },
 
   async fetch(request, env, ctx) {
-    const status = await checkVersions();
-    return new Response(
-      JSON.stringify(
-        {
-          inSync: !status.channel,
-          pendingChannel: status.channel,
-          release: { upstream: status.upRelease, mine: status.myRelease },
-          alpha: { upstream: status.upAlpha, mine: status.myAlpha },
-        },
-        null,
-        2
-      ),
-      { headers: { "content-type": "application/json; charset=utf-8" } }
-    );
+    try {
+      const status = await checkVersions();
+      return new Response(
+        JSON.stringify(
+          {
+            inSync: !status.channel,
+            pendingChannel: status.channel,
+            release: { upstream: status.upRelease, mine: status.myRelease },
+            alpha: { upstream: status.upAlpha, mine: status.myAlpha },
+          },
+          null,
+          2
+        ),
+        { headers: { "content-type": "application/json; charset=utf-8" } }
+      );
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ error: err?.message || String(err) }, null, 2),
+        { status: 500, headers: { "content-type": "application/json; charset=utf-8" } }
+      );
+    }
   },
 };

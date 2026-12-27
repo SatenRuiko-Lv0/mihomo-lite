@@ -9,4 +9,4 @@
 - **编译裁剪（`-tags`）**：
   - 移除 `with_gvisor`（完整保留 `tun.stack: mips` 与 `system`）
   - 启用 `no_tailscale,no_easytier,no_zerotier,no_naive,no_fake_tcp`
-- **定时同步**：每 6 小时自动检测上游正式版与 Alpha 版，有新版本时自动编译并发布 Release（也支持在 Actions 手动触发）。
+- **定时同步**：每 30 分钟自动检测上游正式版与 Alpha 版，有新版本时自动编译并发布 Release（也支持在 Actions 手动触发）。

@@ -9,4 +9,4 @@
 - **编译裁剪（`-tags`）**：
   - 移除 `with_gvisor`（完整保留 `tun.stack: mips` 与 `system`）
   - 启用 `no_tailscale,no_easytier,no_zerotier,no_naive,no_fake_tcp`
-- **定时同步**：每 30 分钟自动检测上游正式版与 Alpha 版，有新版本时自动编译并发布 Release（也支持在 Actions 手动触发）。
+- **精准 15 分钟自动同步**：由 Cloudflare Workers Cron（源码见 [worker/](worker/)）每 15 分钟对比上游正式版与 Alpha 版 `version.txt`，仅在发现新版本时通过 `workflow_dispatch` 秒级触发构建（无无效跳过日志、不受 GitHub 60 天无提交禁用定时限制，也支持在 Actions 手动触发）。

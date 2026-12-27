@@ -57,6 +57,7 @@ jobs:
         with:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
           go-version: '1.26'
+          cache: false
 
       - name: Setup Android NDK
         if: steps.check.outputs.should_build == 'true'
@@ -175,6 +176,7 @@ jobs:
         with:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
           go-version: '1.26'
+          cache: false
 
       - name: Setup Android NDK
         if: steps.check.outputs.should_build == 'true'

@@ -65,12 +65,16 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
 
       - name: Clone upstream tag and patch updater URLs
+        id: clone
         if: steps.check.outputs.should_build == 'true'
         env:
           VERSION: ${{ steps.check.outputs.version }}
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "${VERSION}" "https://github.com/${UPSTREAM_REPO}.git" src
+          UPSTREAM_DATE="$(git -C src show -s --format=%cI HEAD)"
+          echo "Upstream commit date: ${UPSTREAM_DATE}"
+          echo "upstream_date=${UPSTREAM_DATE}" >> "$GITHUB_OUTPUT"
           sed -i "s|https://github.com/${UPSTREAM_REPO}/|https://github.com/${GITHUB_REPOSITORY}/|g" src/component/updater/update_core.go
           COUNT="$(grep -c "https://github.com/${GITHUB_REPOSITORY}/" src/component/updater/update_core.go)"
           grep -n "${GITHUB_REPOSITORY}" src/component/updater/update_core.go
@@ -126,9 +130,23 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.check.outputs.version }}
+          UPSTREAM_DATE: ${{ steps.clone.outputs.upstream_date }}
           RAW_MB: ${{ steps.build.outputs.raw_mb }}
         run: |
           set -euo pipefail
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TREE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MAIN_SHA}" --jq '.tree.sha')"
+          TAG_SHA="$(jq -n \
+            --arg msg "Release ${VERSION} (synced from ${UPSTREAM_REPO})" \
+            --arg tree "${TREE_SHA}" \
+            --arg date "${UPSTREAM_DATE}" \
+            '{message:$msg,tree:$tree,parents:[],author:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date},committer:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date}}' \
+            | gh api -X POST "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${VERSION}" -f "sha=${TAG_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${VERSION}" -f "sha=${TAG_SHA}" >/dev/null
+          fi
           cat <<EOF > release_notes.md
           Slim Android arm64-v8 build synced from ${UPSTREAM_REPO} \`${VERSION}\`.
 
@@ -143,7 +161,6 @@ jobs:
           else
             gh release create "${VERSION}" out/* \
               --repo "${GITHUB_REPOSITORY}" \
-              --target main \
               --latest \
               --title "${VERSION}" \
               --notes-file release_notes.md
@@ -184,6 +201,7 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
 
       - name: Clone upstream Alpha commit and patch updater URLs
+        id: clone
         if: steps.check.outputs.should_build == 'true'
         env:
           VERSION: ${{ steps.check.outputs.version }}
@@ -198,6 +216,9 @@ jobs:
               git checkout FETCH_HEAD
             fi
           )
+          UPSTREAM_DATE="$(git -C src show -s --format=%cI HEAD)"
+          echo "Upstream alpha commit date: ${UPSTREAM_DATE}"
+          echo "upstream_date=${UPSTREAM_DATE}" >> "$GITHUB_OUTPUT"
           sed -i "s|https://github.com/${UPSTREAM_REPO}/|https://github.com/${GITHUB_REPOSITORY}/|g" src/component/updater/update_core.go
           COUNT="$(grep -c "https://github.com/${GITHUB_REPOSITORY}/" src/component/updater/update_core.go)"
           grep -n "${GITHUB_REPOSITORY}" src/component/updater/update_core.go
@@ -253,6 +274,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.check.outputs.version }}
+          UPSTREAM_DATE: ${{ steps.clone.outputs.upstream_date }}
           RAW_MB: ${{ steps.build.outputs.raw_mb }}
         run: |
           set -euo pipefail
@@ -265,9 +287,21 @@ jobs:
           EOF
           sed -i 's/^          //' release_notes.md
           gh release delete Prerelease-Alpha --yes --cleanup-tag --repo "${GITHUB_REPOSITORY}" 2>/dev/null || true
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TREE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MAIN_SHA}" --jq '.tree.sha')"
+          TAG_SHA="$(jq -n \
+            --arg msg "Release ${VERSION} (synced from ${UPSTREAM_REPO})" \
+            --arg tree "${TREE_SHA}" \
+            --arg date "${UPSTREAM_DATE}" \
+            '{message:$msg,tree:$tree,parents:[],author:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date},committer:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date}}' \
+            | gh api -X POST "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/Prerelease-Alpha" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/Prerelease-Alpha" -f "sha=${TAG_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/Prerelease-Alpha" -f "sha=${TAG_SHA}" >/dev/null
+          fi
           gh release create Prerelease-Alpha out/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --target main \
             --prerelease \
             --title "Prerelease-Alpha (${VERSION})" \
             --notes-file release_notes.md

@@ -1,0 +1,307 @@
+name: Build Mihomo Lite (Android arm64-v8)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Channel to sync'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - release
+          - alpha
+      force:
+        description: 'Force rebuild even if version matches'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-mihomo-lite
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: MetaCubeX/mihomo
+  BUILD_TAGS: no_tailscale,no_easytier,no_zerotier,no_naive,no_fake_tcp
+  NDK_VERSION: r29-beta1
+  NDK_TARGET: aarch64-linux-android34
+
+jobs:
+  build-release:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.channel == 'all' || inputs.channel == 'release' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check upstream release version
+        id: check
+        run: |
+          set -euo pipefail
+          UPSTREAM_VER="$(curl -fsSL "https://github.com/${UPSTREAM_REPO}/releases/latest/download/version.txt" | tr -d '\r\n ')"
+          LOCAL_VER="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/version.txt" 2>/dev/null | tr -d '\r\n ' || true)"
+          echo "Upstream release: ${UPSTREAM_VER}"
+          echo "Local release:    ${LOCAL_VER:-<none>}"
+          echo "version=${UPSTREAM_VER}" >> "$GITHUB_OUTPUT"
+          if [ "${UPSTREAM_VER}" != "${LOCAL_VER}" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go (MetaCubeX toolchain)
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.26'
+          cache: false
+
+      - name: Setup Android NDK
+        if: steps.check.outputs.should_build == 'true'
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Clone upstream tag and patch updater URLs
+        id: clone
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${VERSION}" "https://github.com/${UPSTREAM_REPO}.git" src
+          UPSTREAM_DATE="$(git -C src show -s --format=%cI HEAD)"
+          echo "Upstream commit date: ${UPSTREAM_DATE}"
+          echo "upstream_date=${UPSTREAM_DATE}" >> "$GITHUB_OUTPUT"
+          sed -i "s|https://github.com/${UPSTREAM_REPO}/|https://github.com/${GITHUB_REPOSITORY}/|g" src/component/updater/update_core.go
+          COUNT="$(grep -c "https://github.com/${GITHUB_REPOSITORY}/" src/component/updater/update_core.go)"
+          grep -n "${GITHUB_REPOSITORY}" src/component/updater/update_core.go
+          if [ "${COUNT}" -ne 4 ]; then
+            echo "ERROR: expected 4 updater URL replacements in update_core.go, got ${COUNT}" >&2
+            exit 1
+          fi
+
+      - name: Refresh bundled CA certificates
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y ca-certificates
+          sudo update-ca-certificates
+          cp -f /etc/ssl/certs/ca-certificates.crt src/component/ca/ca-certificates.crt
+
+      - name: Build slim Android arm64-v8 binary
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          BUILDTIME="$(date -u)"
+          (
+            cd src
+            go version
+            CC="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/${NDK_TARGET}-clang" \
+            CGO_ENABLED=1 \
+            GOOS=android \
+            GOARCH=arm64 \
+            GOTOOLCHAIN=local \
+            go build -v \
+              -tags "${BUILD_TAGS}" \
+              -trimpath \
+              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
+              -o ../out/mihomo-android-arm64-v8 .
+          )
+          cd out
+          RAW_BYTES="$(stat -c%s mihomo-android-arm64-v8)"
+          echo "raw_mb=$(awk "BEGIN{printf \"%.2f\", ${RAW_BYTES}/1048576}")" >> "$GITHUB_OUTPUT"
+          ls -lh mihomo-android-arm64-v8
+          gzip -9 -c mihomo-android-arm64-v8 > "mihomo-android-arm64-v8-${VERSION}.gz"
+          rm -f mihomo-android-arm64-v8
+          printf '%s\n' "${VERSION}" > version.txt
+          sha256sum "mihomo-android-arm64-v8-${VERSION}.gz" > checksums.txt
+          ls -lh
+        id: build
+
+      - name: Publish Release
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+          UPSTREAM_DATE: ${{ steps.clone.outputs.upstream_date }}
+          RAW_MB: ${{ steps.build.outputs.raw_mb }}
+        run: |
+          set -euo pipefail
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TREE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MAIN_SHA}" --jq '.tree.sha')"
+          TAG_SHA="$(jq -n \
+            --arg msg "Release ${VERSION} (synced from ${UPSTREAM_REPO})" \
+            --arg tree "${TREE_SHA}" \
+            --arg date "${UPSTREAM_DATE}" \
+            '{message:$msg,tree:$tree,parents:[],author:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date},committer:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date}}' \
+            | gh api -X POST "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${VERSION}" -f "sha=${TAG_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${VERSION}" -f "sha=${TAG_SHA}" >/dev/null
+          fi
+          cat <<EOF > release_notes.md
+          Slim Android arm64-v8 build synced from ${UPSTREAM_REPO} \`${VERSION}\`.
+
+          - **Build tags**: \`${BUILD_TAGS}\` (without \`with_gvisor\`)
+          - **Uncompressed size**: ${RAW_MB} MiB
+          - **Self-updater target**: \`${GITHUB_REPOSITORY}\` (panel one-click core upgrade stays on slim builds)
+          EOF
+          sed -i 's/^          //' release_notes.md
+          if gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" out/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${VERSION}" --latest --notes-file release_notes.md --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${VERSION}" out/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --latest \
+              --title "${VERSION}" \
+              --notes-file release_notes.md
+          fi
+
+  build-alpha:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.channel == 'all' || inputs.channel == 'alpha' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check upstream alpha version
+        id: check
+        run: |
+          set -euo pipefail
+          UPSTREAM_VER="$(curl -fsSL "https://github.com/${UPSTREAM_REPO}/releases/download/Prerelease-Alpha/version.txt" | tr -d '\r\n ')"
+          LOCAL_VER="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/Prerelease-Alpha/version.txt" 2>/dev/null | tr -d '\r\n ' || true)"
+          echo "Upstream alpha: ${UPSTREAM_VER}"
+          echo "Local alpha:    ${LOCAL_VER:-<none>}"
+          echo "version=${UPSTREAM_VER}" >> "$GITHUB_OUTPUT"
+          if [ "${UPSTREAM_VER}" != "${LOCAL_VER}" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go (MetaCubeX toolchain)
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.26'
+          cache: false
+
+      - name: Setup Android NDK
+        if: steps.check.outputs.should_build == 'true'
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Clone upstream Alpha commit and patch updater URLs
+        id: clone
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHA="${VERSION#alpha-}"
+          git clone --depth 50 --branch Alpha "https://github.com/${UPSTREAM_REPO}.git" src
+          (
+            cd src
+            if ! git checkout "${SHA}" 2>/dev/null; then
+              git fetch --depth 1 origin "${SHA}"
+              git checkout FETCH_HEAD
+            fi
+          )
+          UPSTREAM_DATE="$(git -C src show -s --format=%cI HEAD)"
+          echo "Upstream alpha commit date: ${UPSTREAM_DATE}"
+          echo "upstream_date=${UPSTREAM_DATE}" >> "$GITHUB_OUTPUT"
+          sed -i "s|https://github.com/${UPSTREAM_REPO}/|https://github.com/${GITHUB_REPOSITORY}/|g" src/component/updater/update_core.go
+          COUNT="$(grep -c "https://github.com/${GITHUB_REPOSITORY}/" src/component/updater/update_core.go)"
+          grep -n "${GITHUB_REPOSITORY}" src/component/updater/update_core.go
+          if [ "${COUNT}" -ne 4 ]; then
+            echo "ERROR: expected 4 updater URL replacements in update_core.go, got ${COUNT}" >&2
+            exit 1
+          fi
+
+      - name: Refresh bundled CA certificates
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y ca-certificates
+          sudo update-ca-certificates
+          cp -f /etc/ssl/certs/ca-certificates.crt src/component/ca/ca-certificates.crt
+
+      - name: Build slim Android arm64-v8 binary (Alpha)
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          BUILDTIME="$(date -u)"
+          (
+            cd src
+            go version
+            CC="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/${NDK_TARGET}-clang" \
+            CGO_ENABLED=1 \
+            GOOS=android \
+            GOARCH=arm64 \
+            GOTOOLCHAIN=local \
+            go build -v \
+              -tags "${BUILD_TAGS}" \
+              -trimpath \
+              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
+              -o ../out/mihomo-android-arm64-v8 .
+          )
+          cd out
+          RAW_BYTES="$(stat -c%s mihomo-android-arm64-v8)"
+          echo "raw_mb=$(awk "BEGIN{printf \"%.2f\", ${RAW_BYTES}/1048576}")" >> "$GITHUB_OUTPUT"
+          ls -lh mihomo-android-arm64-v8
+          gzip -9 -c mihomo-android-arm64-v8 > "mihomo-android-arm64-v8-${VERSION}.gz"
+          rm -f mihomo-android-arm64-v8
+          printf '%s\n' "${VERSION}" > version.txt
+          sha256sum "mihomo-android-arm64-v8-${VERSION}.gz" > checksums.txt
+          ls -lh
+        id: build
+
+      - name: Publish Prerelease-Alpha
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+          UPSTREAM_DATE: ${{ steps.clone.outputs.upstream_date }}
+          RAW_MB: ${{ steps.build.outputs.raw_mb }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > release_notes.md
+          Slim Android arm64-v8 Alpha build synced from ${UPSTREAM_REPO} \`${VERSION}\`.
+
+          - **Build tags**: \`${BUILD_TAGS}\` (without \`with_gvisor\`)
+          - **Uncompressed size**: ${RAW_MB} MiB
+          - **Self-updater target**: \`${GITHUB_REPOSITORY}\`
+          EOF
+          sed -i 's/^          //' release_notes.md
+          gh release delete Prerelease-Alpha --yes --cleanup-tag --repo "${GITHUB_REPOSITORY}" 2>/dev/null || true
+          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TREE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MAIN_SHA}" --jq '.tree.sha')"
+          TAG_SHA="$(jq -n \
+            --arg msg "Release ${VERSION} (synced from ${UPSTREAM_REPO})" \
+            --arg tree "${TREE_SHA}" \
+            --arg date "${UPSTREAM_DATE}" \
+            '{message:$msg,tree:$tree,parents:[],author:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date},committer:{name:"github-actions[bot]",email:"41898282+github-actions[bot]@users.noreply.github.com",date:$date}}' \
+            | gh api -X POST "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/Prerelease-Alpha" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/Prerelease-Alpha" -f "sha=${TAG_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/Prerelease-Alpha" -f "sha=${TAG_SHA}" >/dev/null
+          fi
+          gh release create Prerelease-Alpha out/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --prerelease \
+            --title "Prerelease-Alpha (${VERSION})" \
+            --notes-file release_notes.md
